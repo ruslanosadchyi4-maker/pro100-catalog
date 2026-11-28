@@ -6,3 +6,4 @@ images/
 *.csv
 *.json
 !config.json
+.streamlit/secrets.toml

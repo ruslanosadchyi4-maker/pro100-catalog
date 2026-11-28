@@ -4,31 +4,19 @@ import json
 import re
 import time
 from typing import Any
+
 from google import genai
 from google.genai import types
 import pandas as pd
 from PIL import Image
 import streamlit as st
 
-# Налаштування сторінки
 st.set_page_config(
-	page_title="PRO100 Catalog", page_icon="🛍️", layout="wide"
+	page_title="PRO100 Catalog",
+	page_icon="🛍️",
+	layout="wide",
 )
 
-# Безпечне отримання API-ключа з секретів Streamlit
-api_key = st.secrets.get("GEMINI_API_KEY")
-
-if not api_key:
-	st.error(
-		"⚠️ Не знайдено `GEMINI_API_KEY` у Streamlit Secrets. Будь ласка,"
-		" додайте його в налаштуваннях хмари."
-)
-st.stop()
-
-# Ініціалізація клієнта Gemini
-client = genai.Client(api_key=api_key)
-
-# Назви колонок у фінальному CSV (окремий стовпець під кожне поле)
 CSV_COLUMNS = [
 	"ID",
 	"Source File",
@@ -41,13 +29,16 @@ CSV_COLUMNS = [
 	"Settings",
 ]
 
-# Ініціалізація сховища у st.session_state
 if "catalog_items" not in st.session_state:
 	st.session_state.catalog_items = []
 
 
+def get_gemini_key() -> str:
+	raw = st.secrets.get("GEMINI_API_KEY", "")
+	return str(raw).strip() if raw else ""
+
+
 def clean_cell(value: Any) -> str:
-	"""Прибирає зайві переноси рядків та пробіли, щоб таблиця не ламалась."""
 	if value is None:
 		return ""
 	if isinstance(value, list):
@@ -62,7 +53,6 @@ def clean_cell(value: Any) -> str:
 def optimize_image_bytes(
 	uploaded_file, max_side: int = 1400, quality: int = 85
 ) -> tuple[str, bytes]:
-	"""Зменшує розмір зображення та конвертує у компактний JPEG для швидкої передачі."""
 	uploaded_file.seek(0)
 	img = Image.open(uploaded_file).convert("RGB")
 	width, height = img.size
@@ -83,7 +73,6 @@ def make_batches(items: list[Any], batch_size: int) -> list[list[Any]]:
 
 
 def parse_json_response(raw_text: str) -> list[dict[str, Any]]:
-	"""Безпечно парсить JSON-відповідь навіть якщо модель додала зайві символи."""
 	cleaned = raw_text.strip()
 	if cleaned.startswith("```"):
 		cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
@@ -100,20 +89,20 @@ def parse_json_response(raw_text: str) -> list[dict[str, Any]]:
 
 
 def analyze_photo_batch(
+	client: genai.Client,
 	batch_files: list[tuple[str, bytes]],
 	target_language: str,
 	tone_style: str,
 	max_retries: int = 3,
 ) -> list[dict[str, Any]]:
-	"""Аналізує батч фотографій за один API-запит і повертає список словників."""
 	file_names = [name for name, _ in batch_files]
 	contents: list[Any] = []
 
 	for fname, img_bytes in batch_files:
 		contents.append(f"Зображення з файлу: {fname}")
 		contents.append(
-		types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg")
-	)
+			types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg")
+		)
 
 	prompt = f"""
 Ти — експерт з каталогізації товарів для e-commerce та Shopify.
@@ -170,24 +159,22 @@ def analyze_photo_batch(
 			if attempt < max_retries:
 				time.sleep(1.5 * attempt)
 
-	# Якщо батч не пройшов після всіх спроб — фіксуємо помилку без падіння всієї програми
 	return [
-		{
-			"Source File": clean_cell(fname),
-			"Title": "Помилка обробки",
-			"Category": "",
-			"SKU": "",
-			"Estimated Price (EUR)": "",
-			"Tags": "",
-			"Description": clean_cell(f"Не вдалося обробити фото: {last_error}"),
-			"Settings": f"{target_language} | {tone_style}",
-		}
-		for fname in file_names
+	{
+		"Source File": clean_cell(fname),
+		"Title": "Помилка обробки",
+		"Category": "",
+		"SKU": "",
+		"Estimated Price (EUR)": "",
+		"Tags": "",
+		"Description": clean_cell(f"Не вдалося обробити фото: {last_error}"),
+		"Settings": f"{target_language} | {tone_style}",
+	}
+	for fname in file_names
 	]
 
 
 def build_catalog_dataframe(items: list[dict[str, Any]]) -> pd.DataFrame:
-	"""Формує акуратний DataFrame з чітким порядком колонок."""
 	if not items:
 		return pd.DataFrame(columns=CSV_COLUMNS)
 
@@ -200,11 +187,9 @@ def build_catalog_dataframe(items: list[dict[str, Any]]) -> pd.DataFrame:
 			row[col] = clean_cell(item.get(col, ""))
 		prepared_rows.append(row)
 
-	df = pd.DataFrame(prepared_rows, columns=CSV_COLUMNS)
-	return df
+	return pd.DataFrame(prepared_rows, columns=CSV_COLUMNS)
 
 
-# --- Бокова панель (Sidebar) ---
 with st.sidebar:
 	st.title("🛍️ PRO100 Catalog")
 	st.markdown("### ⚙️ Налаштування генерації")
@@ -212,7 +197,6 @@ with st.sidebar:
 	target_language = st.selectbox(
 		"Мова опису", ["Українська", "English", "Español"]
 	)
-
 	tone_style = st.selectbox(
 		"Стиль комунікації",
 		[
@@ -228,14 +212,12 @@ with st.sidebar:
 		min_value=1,
 		max_value=8,
 		value=5,
-		help="Більший батч зменшує кількість запитів до API та прискорює обробку масиву.",
 	)
 	max_workers = st.slider(
 		"Паралельних потоків",
 		min_value=1,
 		max_value=4,
 		value=2,
-		help="Кількість батчів, які обробляються одночасно.",
 	)
 
 	st.markdown("---")
@@ -244,23 +226,24 @@ with st.sidebar:
 		st.rerun()
 
 	st.markdown("---")
-	st.markdown("### ℹ️ Про застосунок")
-	st.info(
-		"Пакетний аналіз товарів через Gemini Vision з експортом у чисто"
-		" структурований CSV для каталогу та Shopify."
-	)
+	st.caption("🚀 Версія: 2.0.1")
 
-	st.markdown("---")
-	st.caption("🚀 Версія: 2.0.0 (Batch & Clean CSV)")
-	st.caption("☁️ Розгорнуто на Streamlit Cloud")
-
-# --- Головний екран ---
 st.title("📦 Автоматизований каталог товарів")
 st.markdown(
 	"Завантажте **одне або одразу декілька зображень товарів** — ШІ обробить"
 	" їх батчами та сформує акуратну таблицю з окремими стовпцями під кожне"
 	" поле."
 )
+
+api_key = get_gemini_key()
+if not api_key:
+	st.warning(
+		"⚠️ Не знайдено `GEMINI_API_KEY` у Secrets. Додайте його в "
+		"`.streamlit/secrets.toml` або в налаштуваннях Streamlit Cloud."
+	)
+	st.stop()
+
+client = genai.Client(api_key=api_key)
 
 uploaded_files = st.file_uploader(
 	"Виберіть одне або кілька зображень товарів",
@@ -270,17 +253,10 @@ uploaded_files = st.file_uploader(
 
 if uploaded_files:
 	st.markdown(f"#### 🖼️ Обрано файлів: **{len(uploaded_files)}**")
-
-	# Компактне прев'ю завантажених фото
 	preview_cols = st.columns(min(len(uploaded_files), 5))
 	for idx, f in enumerate(uploaded_files[:10]):
 		with preview_cols[idx % len(preview_cols)]:
 			st.image(f, caption=f.name, use_container_width=True)
-	if len(uploaded_files) > 10:
-		st.caption(
-			f"...та ще {len(uploaded_files) - 10} фото (усі будуть включені в"
-			" обробку)."
-		)
 
 	if st.button(
 		f"🚀 Запустити пакетний аналіз ({len(uploaded_files)} фото)",
@@ -295,7 +271,6 @@ if uploaded_files:
 			optimized_files = [optimize_image_bytes(f) for f in uploaded_files]
 			batches = make_batches(optimized_files, batch_size=batch_size)
 
-			# Зберігаємо порядок батчів, щоб результати йшли послідовно
 			batch_results: dict[int, list[dict[str, Any]]] = {}
 			completed_batches = 0
 			total_batches = len(batches)
@@ -304,20 +279,24 @@ if uploaded_files:
 				max_workers=min(max_workers, total_batches)
 			) as executor:
 				future_to_idx = {
-				executor.submit(
-					analyze_photo_batch, batch, target_language, tone_style
-				): b_idx
-				for b_idx, batch in enumerate(batches)
-			}
+					executor.submit(
+						analyze_photo_batch,
+						client,
+						batch,
+						target_language,
+						tone_style,
+					): b_idx
+					for b_idx, batch in enumerate(batches)
+				}
 
-			for future in as_completed(future_to_idx):
-				b_idx = future_to_idx[future]
-				batch_results[b_idx] = future.result()
-				completed_batches += 1
-				progress_bar.progress(completed_batches / total_batches)
-				status_text.info(
-					f"Оброблено батчів: {completed_batches} з {total_batches}..."
-				)
+				for future in as_completed(future_to_idx):
+					b_idx = future_to_idx[future]
+					batch_results[b_idx] = future.result()
+					completed_batches += 1
+					progress_bar.progress(completed_batches / total_batches)
+					status_text.info(
+						f"Оброблено батчів: {completed_batches} з {total_batches}..."
+					)
 
 			added_items: list[dict[str, Any]] = []
 			for b_idx in range(total_batches):
@@ -337,42 +316,24 @@ if uploaded_files:
 			progress_bar.empty()
 			st.error(f"Сталася помилка під час пакетного аналізу: {e}")
 
-	# --- Вивід таблиці каталогу та експорт у CSV ---
-	if st.session_state.catalog_items:
-		st.markdown("---")
-		df_catalog = build_catalog_dataframe(st.session_state.catalog_items)
-		csv_bytes = df_catalog.to_csv(index=False, encoding="utf-8-sig").encode(
-			"utf-8-sig"
+if st.session_state.catalog_items:
+	st.markdown("---")
+	df_catalog = build_catalog_dataframe(st.session_state.catalog_items)
+	csv_bytes = df_catalog.to_csv(index=False, encoding="utf-8-sig").encode(
+		"utf-8-sig"
+	)
+
+	col_title, col_btn = st.columns([3, 1])
+	with col_title:
+		st.markdown(f"### 📚 Таблиця каталогу ({len(df_catalog)} позицій)")
+	with col_btn:
+		st.download_button(
+			label="📥 Завантажити чистий CSV",
+			data=csv_bytes,
+			file_name="pro100_catalog_clean.csv",
+			mime="text/csv",
+			type="secondary",
+			use_container_width=True,
 		)
 
-		col_title, col_btn = st.columns([3, 1])
-		with col_title:
-			st.markdown(
-				f"### 📚 Таблиця каталогу ({len(df_catalog)} позицій)"
-			)
-		with col_btn:
-			st.download_button(
-				label="📥 Завантажити чистий CSV",
-				data=csv_bytes,
-				file_name="pro100_catalog_clean.csv",
-				mime="text/csv",
-				type="secondary",
-				use_container_width=True,
-			)
-
-	# Професійний табличний перегляд перед завантаженням
 	st.dataframe(df_catalog, use_container_width=True, hide_index=True)
-
-	# Детальний перегляд кожної картки за потреби
-	with st.expander("🔍 Детальний перегляд карток по позиціях"):
-		for _, row in df_catalog.iterrows():
-			st.markdown(f"**#{row['ID']} — {row['Title']}** (`{row['SKU']}`)")
-			st.caption(
-				f"Файл: {row['Source File']} | Категорія: {row['Category']} | Ціна:"
-				f" €{row['Estimated Price (EUR)']} | {row['Settings']}"
-			)
-			if row["Tags"]:
-				st.write(f"**Теги:** {row['Tags']}")
-			if row["Description"]:
-				st.write(row["Description"])
-			st.divider()
