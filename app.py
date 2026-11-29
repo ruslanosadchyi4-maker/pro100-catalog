@@ -23,11 +23,35 @@ CSV_COLUMNS = [
 	"Title",
 	"Category",
 	"SKU",
-	"Estimated Price (EUR)",
+	"Market Price",
+	"Currency & Region",
 	"Tags",
 	"Description",
 	"Settings",
 ]
+
+REGIONS_CONFIG: dict[str, dict[str, str]] = {
+	"Європа (ЄС / Іспанія)": {
+		"market": "European Union / Spain",
+		"currency": "EUR",
+		"hint": "шукай ціни в євро (EUR) на європейських та іспанських ринках",
+	},
+	"США": {
+		"market": "United States",
+		"currency": "USD",
+		"hint": "шукай ціни в доларах США (USD) на ринку США",
+	},
+	"Велика Британія": {
+		"market": "United Kingdom",
+		"currency": "GBP",
+		"hint": "шукай ціни у фунтах стерлінгів (GBP) на ринку Великої Британії",
+	},
+	"Україна": {
+		"market": "Ukraine",
+		"currency": "UAH",
+		"hint": "шукай ціни в гривнях (UAH) на українському ринку",
+	},
+}
 
 if "catalog_items" not in st.session_state:
 	st.session_state.catalog_items = []
@@ -78,6 +102,11 @@ def parse_json_response(raw_text: str) -> list[dict[str, Any]]:
 		cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
 		cleaned = re.sub(r"\s*```$", "", cleaned)
 
+	# Якщо модель додала пояснення до або після JSON-масиву, витягуємо масив
+	match = re.search(r"\[.*\]", cleaned, flags=re.DOTALL)
+	if match:
+		cleaned = match.group(0)
+
 	parsed = json.loads(cleaned)
 	if isinstance(parsed, dict):
 		if "items" in parsed and isinstance(parsed["items"], list):
@@ -93,6 +122,10 @@ def analyze_photo_batch(
 	batch_files: list[tuple[str, bytes]],
 	target_language: str,
 	tone_style: str,
+	region_label: str,
+	region_market: str,
+	currency_code: str,
+	region_hint: str,
 	max_retries: int = 3,
 ) -> list[dict[str, Any]]:
 	file_names = [name for name, _ in batch_files]
@@ -106,19 +139,26 @@ def analyze_photo_batch(
 
 	prompt = f"""
 Ти — експерт з каталогізації товарів для e-commerce та Shopify.
-Проаналізуй УСІ надані зображення ({', '.join(file_names)}) і поверни JSON-масив об'єктів — по одному об'єкту на кожне зображення у вказаному порядку.
+Проаналізуй УСІ надані зображення ({', '.join(file_names)}) і знайди АКТУАЛЬНІ РИНКОВІ ЦІНИ через пошук для регіону: {region_market} ({region_label}).
+Інструкція по регіону та валюті: {region_hint}. Валюта ціни: {currency_code}.
 
-ВАЖЛИВО:
-- Усі текстові значення (title, category, tags, description) мають бути написані мовою: {target_language}.
-- Стиль опису має відповідати вимозі: {tone_style}.
-- Поверни ВИКЛЮЧНО валідний JSON-масив без markdown-блоків і зайвого тексту.
+СУВОРІ ПРАВИЛА ДЛЯ ЦІН (НЕ ВИГАДУЙ):
+- Шукай реальні актуальні ринкові ціни саме для регіону "{region_market}" у валюті "{currency_code}".
+- ЗАБОРОНЕНО вигадувати ціни або ставити випадкові числа «на око», якщо товар не вдається впізнати або ціна не підтверджується пошуком/реальними аналогами.
+- Якщо знайдено реальну ціну або діапазон — вкажи число або діапазон у {currency_code}, наприклад "49.00" або "45.00 - 65.00" (без зайвого тексту в полі ціни).
+- Якщо достовірну ціну для цього регіону визначити неможливо — вкажи "Не визначено" (або "Not determined" англійською / "No determinado" іспанською, відповідно до мови опису).
 
-Для кожного зображення заповни поля:
+ЗАГАЛЬНІ ВИМОГИ:
+- Поверни JSON-масив об'єктів — по одному об'єкту на кожне зображення у вказаному порядку.
+- Усі текстові значення (title, category, tags, description, market_price) мають бути мовою: {target_language}.
+- Стиль опису: {tone_style}.
+
+Поля кожного об'єкта:
 - "source_file": точна назва файлу зі списку вище
-- "title": коротка, чітка та приваблива назва товару
+- "title": коротка, чітка та приваблива назва товару (та модель/бренд, якщо впізнані)
 - "category": основна категорія товару
 - "sku": логічний артикул (наприклад, PRD-10482)
-- "estimated_price_eur": орієнтовна ринкова ціна числом або діапазоном у євро, наприклад "29.00" або "25.00 - 35.00"
+- "market_price": актуальна ціна або діапазон у {currency_code}, або "Не визначено"
 - "tags": 3–5 ключових тегів через кому
 - "description": чистий структурований опис товару в один абзац без переносів рядка
 """
@@ -128,11 +168,11 @@ def analyze_photo_batch(
 	for attempt in range(1, max_retries + 1):
 		try:
 			response = client.models.generate_content(
-				model="gemini-3.5-flash",
+				model="gemini-2.5-flash",
 				contents=contents,
 				config=types.GenerateContentConfig(
-					response_mime_type="application/json",
-					temperature=0.2,
+					tools=[types.Tool(google_search=types.GoogleSearch())],
+					temperature=0.1,
 				),
 			)
 			rows = parse_json_response(response.text or "[]")
@@ -145,12 +185,15 @@ def analyze_photo_batch(
 					"Title": clean_cell(row.get("title") or fname),
 					"Category": clean_cell(row.get("category") or "General"),
 					"SKU": clean_cell(row.get("sku") or f"PRD-{idx + 1:05d}"),
-					"Estimated Price (EUR)": clean_cell(
-						row.get("estimated_price_eur") or ""
+					"Market Price": clean_cell(
+						row.get("market_price")
+						or row.get("estimated_price")
+						or "Не визначено"
 					),
+					"Currency & Region": f"{currency_code} ({region_label})",
 					"Tags": clean_cell(row.get("tags") or ""),
 					"Description": clean_cell(row.get("description") or ""),
-					"Settings": f"{target_language} | {tone_style}",
+					"Settings": f"{target_language} | {tone_style} | {region_label}",
 				})
 			return normalized_batch
 
@@ -160,17 +203,18 @@ def analyze_photo_batch(
 				time.sleep(1.5 * attempt)
 
 	return [
-	{
-		"Source File": clean_cell(fname),
-		"Title": "Помилка обробки",
-		"Category": "",
-		"SKU": "",
-		"Estimated Price (EUR)": "",
-		"Tags": "",
-		"Description": clean_cell(f"Не вдалося обробити фото: {last_error}"),
-		"Settings": f"{target_language} | {tone_style}",
-	}
-	for fname in file_names
+		{
+			"Source File": clean_cell(fname),
+			"Title": "Помилка обробки",
+			"Category": "",
+			"SKU": "",
+			"Market Price": "Не визначено",
+			"Currency & Region": f"{currency_code} ({region_label})",
+			"Tags": "",
+			"Description": clean_cell(f"Не вдалося обробити фото: {last_error}"),
+			"Settings": f"{target_language} | {tone_style} | {region_label}",
+		}
+		for fname in file_names
 	]
 
 
@@ -206,12 +250,43 @@ with st.sidebar:
 		],
 	)
 
+	st.markdown("### 🌍 Регіон і валюта пошуку цін")
+	region_choice = st.selectbox(
+		"Регіон пошуку",
+		list(REGIONS_CONFIG.keys()) + ["Інший регіон (вручну)"],
+		index=0,
+	)
+
+	if region_choice == "Інший регіон (вручну)":
+		custom_region = st.text_input(
+			"Назва країни або регіону",
+			placeholder="Наприклад: Канада або Німеччина",
+		)
+		custom_currency = st.text_input(
+			"Код валюти",
+			value="EUR",
+			max_chars=10,
+		)
+		region_label = custom_region.strip() or "Custom Region"
+		region_market = region_label
+		currency_code = (custom_currency.strip().upper() or "EUR")
+		region_hint = (
+			f"шукай актуальні ціни у валюті {currency_code} на ринку {region_market}"
+		)
+	else:
+		cfg = REGIONS_CONFIG[region_choice]
+		region_label = region_choice
+		region_market = cfg["market"]
+		currency_code = cfg["currency"]
+		region_hint = cfg["hint"]
+
 	st.markdown("### ⚡ Швидкість і батчі")
 	batch_size = st.slider(
 		"Фото в одному запиті (батч)",
 		min_value=1,
-		max_value=8,
-		value=5,
+		max_value=6,
+		value=3,
+		help="Для пошуку цін через Google Search краще тримати батч 2–3 фото для вищої точності.",
 	)
 	max_workers = st.slider(
 		"Паралельних потоків",
@@ -226,14 +301,15 @@ with st.sidebar:
 		st.rerun()
 
 	st.markdown("---")
-	st.caption("🚀 Версія: 2.0.1")
+	st.caption("🚀 Версія: 2.1.0 (Search + Region Selector)")
 
 st.title("📦 Автоматизований каталог товарів")
 st.markdown(
-	"Завантажте **одне або одразу декілька зображень товарів** — ШІ обробить"
-	" їх батчами та сформує акуратну таблицю з окремими стовпцями під кожне"
-	" поле."
+	"Завантажте **одне або одразу декілька зображень товарів** — ШІ проаналізує"
+	" їх із пошуком актуальних цін у вибраному регіоні та сформує таблицю"
+	" для експорту в CSV."
 )
+st.caption(f"Активний ринок пошуку цін: **{region_label}** · Валюта: **{currency_code}**")
 
 api_key = get_gemini_key()
 if not api_key:
@@ -259,7 +335,7 @@ if uploaded_files:
 			st.image(f, caption=f.name, use_container_width=True)
 
 	if st.button(
-		f"🚀 Запустити пакетний аналіз ({len(uploaded_files)} фото)",
+		f"🚀 Запустити аналіз і пошук цін ({len(uploaded_files)} фото)",
 		type="primary",
 	):
 		start_time = time.time()
@@ -285,6 +361,10 @@ if uploaded_files:
 						batch,
 						target_language,
 						tone_style,
+						region_label,
+						region_market,
+						currency_code,
+						region_hint,
 					): b_idx
 					for b_idx, batch in enumerate(batches)
 				}
