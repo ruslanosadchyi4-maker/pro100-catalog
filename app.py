@@ -168,7 +168,7 @@ def analyze_photo_batch(
 	for attempt in range(1, max_retries + 1):
 		try:
 			response = client.models.generate_content(
-				model="gemini-3.5-flash",
+				model="gemini-3.8-flash",
 				contents=contents,
 				config=types.GenerateContentConfig(
 					tools=[types.Tool(google_search=types.GoogleSearch())],
